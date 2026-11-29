@@ -33,6 +33,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
@@ -181,13 +182,43 @@ public class SessionBindingLifecycleTests {
 				}
 			});
 		}
-		Throwable failure = assertThrows(Throwable.class, session::invalidate);
+		IllegalStateException failure = assertThrows(IllegalStateException.class, session::invalidate);
 		assertEquals(2, removed.get());
 		assertEquals(1, failure.getSuppressed().length);
-		assertEquals(Set.of("one", "two"), Set.of(failure.getMessage(), failure.getSuppressed()[0].getMessage()));
+		assertEquals(Set.of("one", "two"), Set.of(failure.getCause().getMessage(), failure.getSuppressed()[0].getMessage()));
 		assertTrue(session.isInvalidated());
 		assertThrows(IllegalStateException.class, session::invalidate);
 		assertThrows(IllegalStateException.class, () -> session.setAttribute("later", "value"));
+	}
+
+	@Test
+	public void replacementFailuresStayWithTheSessionOperationThatReportedThem() {
+		RuntimeException shared = new IllegalArgumentException("reused listener failure");
+		HttpSessionBindingListener replacement = new HttpSessionBindingListener() {
+			@Override
+			public void valueBound(HttpSessionBindingEvent event) {
+				throw shared;
+			}
+		};
+
+		IllegalStateException[] reports = new IllegalStateException[2];
+		for (int i = 0; i < reports.length; i++) {
+			SokletHttpSession session = session();
+			RuntimeException unbindingFailure = new IllegalStateException("old value " + i);
+			session.setAttribute("key", new HttpSessionBindingListener() {
+				@Override
+				public void valueUnbound(HttpSessionBindingEvent event) {
+					throw unbindingFailure;
+				}
+			});
+			reports[i] = assertThrows(IllegalStateException.class, () -> session.setAttribute("key", replacement));
+			assertSame(replacement, session.getAttribute("key"));
+			assertSame(shared, reports[i].getCause());
+			assertArrayEquals(new Throwable[]{unbindingFailure}, reports[i].getSuppressed());
+		}
+		assertNotSame(reports[0], reports[1]);
+		assertEquals(1, reports[0].getSuppressed().length);
+		assertEquals(0, shared.getSuppressed().length);
 	}
 
 	@Test

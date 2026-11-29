@@ -48,6 +48,12 @@ import static java.util.Objects.requireNonNull;
  * but does not schedule eviction. Applications own session persistence,
  * expiration checks, and invalidation.
  * <p>
+ * Each request retains its own previous-access timestamp, including when other
+ * requests use the same session concurrently. Its ID, attributes, timeout,
+ * and invalidation are shared by all request views. The session store can
+ * read the latest request time from {@link #getSessionStoreHandle()}. Binding
+ * and unbinding events use this same handle as their session across requests.
+ * <p>
  * Concurrent identical attribute setters share the pre-publication binding notification.
  * Ordinary setters wait up to 200 milliseconds for its result, returning earlier
  * on interruption while preserving the interrupt flag. On timeout or interruption,
@@ -59,7 +65,9 @@ import static java.util.Objects.requireNonNull;
  * decision, restoring publication unless another removal or replacement follows. A setter invoked by
  * a binding listener joins without waiting, allowing listener reentry. Listener
  * failures reach the owner and setters that observe its completion before returning.
- * Binding listeners should avoid locks or other work a concurrent setter may hold.
+ * A single failure propagates unchanged. Multiple failures from one operation are reported
+ * in an {@link IllegalStateException} with the first failure as its cause and the later failures
+ * suppressed in callback order. Binding listeners should avoid locks or other work a concurrent setter may hold.
  *
  * @author <a href="https://www.revetkn.com">Mark Allen</a>
  */
@@ -78,78 +86,104 @@ public final class SokletHttpSession implements HttpSession {
 	}
 
 	@NonNull
-	private volatile UUID sessionId;
-	@NonNull
-	private final Object stateLock;
-	// Guarded by stateLock; callbacks never execute while holding that lock.
-	@NonNull
-	private final Map<@NonNull String, @NonNull IdentityHashMap<@NonNull Object, @NonNull PendingBinding>> pendingBindings;
-	@NonNull
-	private final Instant createdAt;
-	@NonNull
-	private volatile Instant lastAccessedAt;
-	@NonNull
-	private final Map<@NonNull String, @NonNull Object> attributes;
-	@NonNull
-	private final ServletContext servletContext;
-	private volatile boolean invalidated;
-	private volatile int maxInactiveInterval;
-	private volatile boolean isNew;
+	private final State state;
+	// Null on the store handle, which reads the shared activity timestamp.
+	@Nullable
+	private final Instant previousRequestAccessedAt;
 
-	@NonNull
-	public static SokletHttpSession fromServletContext(@NonNull ServletContext servletContext) {
-		requireNonNull(servletContext);
-		return new SokletHttpSession(servletContext);
+	// Every request has its own access timestamp and shares the session's state.
+	// The state object is the monitor; listeners execute outside that monitor.
+	private static final class State {
+		@NonNull
+		private volatile UUID sessionId = UUID.randomUUID();
+		@NonNull
+		private final Map<@NonNull String, @NonNull IdentityHashMap<@NonNull Object, @NonNull PendingBinding>> pendingBindings = new HashMap<>();
+		@NonNull
+		private final Instant createdAt = Instant.now();
+		@NonNull
+		private Instant currentAccessedAt = this.createdAt;
+		@NonNull
+		private final Map<@NonNull String, @NonNull Object> attributes = new ConcurrentHashMap<>();
+		@NonNull
+		private final ServletContext servletContext;
+		private volatile boolean invalidated;
+		private volatile int maxInactiveInterval;
+		private volatile boolean isNew = true;
+		@NonNull
+		private final SokletHttpSession storeHandle;
+
+		private State(@NonNull ServletContext servletContext) {
+			this.servletContext = requireNonNull(servletContext);
+			// ServletContext uses minutes and HttpSession uses seconds.
+			this.maxInactiveInterval = (int) Math.min(Integer.MAX_VALUE,
+					Math.max(0L, servletContext.getSessionTimeout()) * 60L);
+			this.storeHandle = new SokletHttpSession(this, null);
+		}
 	}
 
-	private SokletHttpSession(@NonNull ServletContext servletContext) {
-		requireNonNull(servletContext);
+	/**
+	 * Creates a session and returns its {@linkplain #getSessionStoreHandle() store handle}.
+	 *
+	 * @param servletContext the context that owns the session
+	 * @return the new session's store handle
+	 */
+	@NonNull
+	public static SokletHttpSession fromServletContext(@NonNull ServletContext servletContext) {
+		return new State(servletContext).storeHandle;
+	}
 
-		this.sessionId = UUID.randomUUID();
-		this.stateLock = new Object();
-		this.pendingBindings = new HashMap<>();
-		this.createdAt = Instant.now();
-		this.lastAccessedAt = this.createdAt;
-		this.attributes = new ConcurrentHashMap<>();
-		this.servletContext = servletContext;
-		this.invalidated = false;
-		// ServletContext uses minutes; HttpSession uses seconds. Preserve "never
-		// expires" for nonpositive values and saturate instead of overflowing.
-		this.maxInactiveInterval = (int) Math.min(Integer.MAX_VALUE,
-				Math.max(0L, servletContext.getSessionTimeout()) * 60L);
-		this.isNew = true;
+	@NonNull
+	static SokletHttpSession createForRequest(@NonNull ServletContext servletContext) {
+		State state = new State(servletContext);
+		return new SokletHttpSession(state, state.createdAt);
+	}
+
+	private SokletHttpSession(@NonNull State state, @Nullable Instant previousRequestAccessedAt) {
+		this.state = state;
+		this.previousRequestAccessedAt = previousRequestAccessedAt;
+	}
+
+	/**
+	 * Returns the shared handle for persistence and idle-time checks. Its
+	 * {@link #getLastAccessedTime()} reports the latest request association, or
+	 * creation time until the next request arrives. Reading the handle or its
+	 * timestamp does not record a request.
+	 *
+	 * @return the same store handle for every view of this session
+	 * @throws IllegalStateException if the session is invalidated
+	 * @since 2.1.0
+	 */
+	@NonNull
+	public SokletHttpSession getSessionStoreHandle() {
+		ensureNotInvalidated();
+		return this.state.storeHandle;
 	}
 
 	void setSessionId(@NonNull UUID sessionId) {
 		requireNonNull(sessionId);
-		synchronized (this.stateLock) {
+		synchronized (this.state) {
 			ensureNotInvalidated();
-			this.sessionId = sessionId;
+			this.state.sessionId = sessionId;
 		}
 	}
 
 	@NonNull
 	private UUID getSessionId() {
-		return this.sessionId;
+		return this.state.sessionId;
 	}
 
 	@NonNull
 	private Instant getCreatedAt() {
-		return this.createdAt;
-	}
-
-	@NonNull
-	private Instant getLastAccessedAt() {
-		return this.lastAccessedAt;
+		return this.state.createdAt;
 	}
 
 	@NonNull
 	private Map<@NonNull String, @NonNull Object> getAttributes() {
-		return this.attributes;
+		return this.state.attributes;
 	}
 
 	boolean isInvalidated() {
-		return this.invalidated;
+		return this.state.invalidated;
 	}
 
 	private void ensureNotInvalidated() {
@@ -157,17 +191,15 @@ public final class SokletHttpSession implements HttpSession {
 			throw new IllegalStateException("Session is invalidated");
 	}
 
-	void markAccessed() {
-		synchronized (this.stateLock) {
-			ensureNotInvalidated();
-			this.lastAccessedAt = Instant.now();
-		}
-	}
-
-	void markNotNew() {
-		synchronized (this.stateLock) {
-			ensureNotInvalidated();
-			this.isNew = false;
+	@Nullable
+	SokletHttpSession associateRequest() {
+		synchronized (this.state) {
+			if (this.state.invalidated)
+				return null;
+			Instant previous = this.state.currentAccessedAt;
+			this.state.currentAccessedAt = Instant.now();
+			this.state.isNew = false;
+			return new SokletHttpSession(this.state, previous);
 		}
 	}
 
@@ -182,35 +214,37 @@ public final class SokletHttpSession implements HttpSession {
 	@Override
 	@NonNull
 	public String getId() {
-		ensureNotInvalidated();
 		return getSessionId().toString();
 	}
 
 	@Override
 	public long getLastAccessedTime() {
-		ensureNotInvalidated();
-		return getLastAccessedAt().toEpochMilli();
+		synchronized (this.state) {
+			ensureNotInvalidated();
+			return (this.previousRequestAccessedAt == null ? this.state.currentAccessedAt
+					: this.previousRequestAccessedAt).toEpochMilli();
+		}
 	}
 
 	@Override
 	@NonNull
 	public ServletContext getServletContext() {
 		ensureNotInvalidated();
-		return this.servletContext;
+		return this.state.servletContext;
 	}
 
 	@Override
 	public void setMaxInactiveInterval(int interval) {
-		synchronized (this.stateLock) {
+		synchronized (this.state) {
 			ensureNotInvalidated();
-			this.maxInactiveInterval = interval;
+			this.state.maxInactiveInterval = interval;
 		}
 	}
 
 	@Override
 	public int getMaxInactiveInterval() {
 		ensureNotInvalidated();
-		return this.maxInactiveInterval;
+		return this.state.maxInactiveInterval;
 	}
 
 	@Override
@@ -224,7 +258,7 @@ public final class SokletHttpSession implements HttpSession {
 	@Override
 	@Nullable
 	public Object getAttribute(@Nullable String name) {
-		synchronized (this.stateLock) {
+		synchronized (this.state) {
 			ensureNotInvalidated();
 			return name == null ? null : getAttributes().get(name);
 		}
@@ -241,7 +275,7 @@ public final class SokletHttpSession implements HttpSession {
 	@Override
 	@NonNull
 	public Enumeration<@NonNull String> getAttributeNames() {
-		synchronized (this.stateLock) {
+		synchronized (this.state) {
 			ensureNotInvalidated();
 			return Collections.enumeration(new ArrayList<>(getAttributes().keySet()));
 		}
@@ -267,13 +301,13 @@ public final class SokletHttpSession implements HttpSession {
 
 		PendingBinding pendingBinding;
 		boolean ownsBinding;
-		synchronized (this.stateLock) {
+		synchronized (this.state) {
 			ensureNotInvalidated();
 			if (getAttributes().get(name) == value) {
 				supersedePendingBindings(name);
 				return;
 			}
-			IdentityHashMap<Object, PendingBinding> bindings = this.pendingBindings.computeIfAbsent(name,
+			IdentityHashMap<Object, PendingBinding> bindings = this.state.pendingBindings.computeIfAbsent(name,
 					ignored -> new IdentityHashMap<>());
 			pendingBinding = bindings.get(value);
 			if (pendingBinding != null && !pendingBinding.decided && pendingBinding.superseded) {
@@ -302,17 +336,17 @@ public final class SokletHttpSession implements HttpSession {
 			return;
 		}
 
-		Throwable failure = null;
+		BindingFailures failures = new BindingFailures();
 		try {
 			// Notify before publication, with no state lock held. Identical concurrent
 			// setters share this operation instead of delivering a second pre-bind.
-			failure = notifyBindingListener(name, value, true, null);
+			failures.record(notifyBindingListener(name, value, true));
 			Object existingValue = null;
 			boolean published;
 			boolean invalidated;
-			synchronized (this.stateLock) {
+			synchronized (this.state) {
 				pendingBinding.decided = true;
-				invalidated = this.invalidated;
+				invalidated = this.state.invalidated;
 				published = !invalidated && !pendingBinding.superseded;
 				if (published) {
 					existingValue = getAttributes().put(name, value);
@@ -322,40 +356,32 @@ public final class SokletHttpSession implements HttpSession {
 			if (published) {
 				// The replaced object is no longer visible before it is notified.
 				if (existingValue != value)
-					failure = notifyBindingListener(name, existingValue, false, failure);
+					failures.record(notifyBindingListener(name, existingValue, false));
 			} else {
 				// Balance the pre-bind without undoing a newer write or invalidation.
-				failure = notifyBindingListener(name, value, false, failure);
-				if (invalidated) {
-					IllegalStateException invalidatedFailure = new IllegalStateException("Session is invalidated");
-					if (failure == null)
-						failure = invalidatedFailure;
-					else
-						failure.addSuppressed(invalidatedFailure);
-				}
+				failures.record(notifyBindingListener(name, value, false));
+				if (invalidated)
+					failures.record(new IllegalStateException("Session is invalidated"));
 			}
 		} catch (Throwable e) {
-			if (failure == null)
-				failure = e;
-			else if (failure != e)
-				failure.addSuppressed(e);
+			failures.record(e);
 		} finally {
-			synchronized (this.stateLock) {
-				pendingBinding.failure = failure;
+			synchronized (this.state) {
+				pendingBinding.failure = failures.result();
 				pendingBinding.completed = true;
-				IdentityHashMap<Object, PendingBinding> bindings = this.pendingBindings.get(name);
+				IdentityHashMap<Object, PendingBinding> bindings = this.state.pendingBindings.get(name);
 				if (bindings != null && bindings.remove(value, pendingBinding) && bindings.isEmpty())
-					this.pendingBindings.remove(name);
-				this.stateLock.notifyAll();
+					this.state.pendingBindings.remove(name);
+				this.state.notifyAll();
 			}
 		}
 
-		rethrowListenerFailure(failure);
+		rethrowListenerFailure(failures.result());
 	}
 
-	// Called only under stateLock; retains no history after pending callbacks finish.
+	// Called only under the session state lock; retains no history after pending callbacks finish.
 	private void supersedePendingBindings(@NonNull String name) {
-		IdentityHashMap<Object, PendingBinding> bindings = this.pendingBindings.get(name);
+		IdentityHashMap<Object, PendingBinding> bindings = this.state.pendingBindings.get(name);
 		if (bindings != null)
 			for (PendingBinding binding : bindings.values())
 				binding.superseded = true;
@@ -372,14 +398,14 @@ public final class SokletHttpSession implements HttpSession {
 		boolean interrupted = false;
 		Throwable failure;
 		try {
-			synchronized (this.stateLock) {
+			synchronized (this.state) {
 				long deadline = System.nanoTime() + BINDING_WAIT_TIMEOUT_NANOS;
-				while (!pendingBinding.completed && !this.invalidated) {
+				while (!pendingBinding.completed && !this.state.invalidated) {
 					long remaining = deadline - System.nanoTime();
 					if (remaining <= 0)
 						break;
 					try {
-						TimeUnit.NANOSECONDS.timedWait(this.stateLock, remaining);
+						TimeUnit.NANOSECONDS.timedWait(this.state, remaining);
 					} catch (InterruptedException e) {
 						interrupted = true;
 						break;
@@ -422,13 +448,13 @@ public final class SokletHttpSession implements HttpSession {
 		requireNonNull(name);
 
 		Object existingValue;
-		synchronized (this.stateLock) {
+		synchronized (this.state) {
 			ensureNotInvalidated();
 			supersedePendingBindings(name);
 			existingValue = getAttributes().remove(name);
 		}
 
-		rethrowListenerFailure(notifyBindingListener(name, existingValue, false, null));
+		rethrowListenerFailure(notifyBindingListener(name, existingValue, false));
 	}
 
 	@Override
@@ -443,42 +469,61 @@ public final class SokletHttpSession implements HttpSession {
 	@Override
 	public void invalidate() {
 		Map<@NonNull String, @NonNull Object> removedAttributes;
-		synchronized (this.stateLock) {
+		synchronized (this.state) {
 			ensureNotInvalidated();
 			removedAttributes = Map.copyOf(getAttributes());
 			getAttributes().clear();
-			this.invalidated = true;
-			this.stateLock.notifyAll();
+			this.state.invalidated = true;
+			this.state.notifyAll();
 		}
 
-		Throwable failure = null;
+		BindingFailures failures = new BindingFailures();
 		for (Map.Entry<@NonNull String, @NonNull Object> entry : removedAttributes.entrySet())
-			failure = notifyBindingListener(entry.getKey(), entry.getValue(), false, failure);
+			failures.record(notifyBindingListener(entry.getKey(), entry.getValue(), false));
 
-		rethrowListenerFailure(failure);
+		rethrowListenerFailure(failures.result());
+	}
+
+	// One accumulator belongs to one attribute change or session invalidation.
+	private static final class BindingFailures {
+		@Nullable
+		private Throwable first;
+		@Nullable
+		private IllegalStateException aggregate;
+
+		private void record(@Nullable Throwable failure) {
+			if (failure == null)
+				return;
+			if (this.first == null) {
+				this.first = failure;
+				return;
+			}
+			if (this.aggregate == null)
+				this.aggregate = new IllegalStateException("Multiple failures during a session binding operation", this.first);
+			this.aggregate.addSuppressed(failure);
+		}
+
+		@Nullable
+		private Throwable result() {
+			return this.aggregate == null ? this.first : this.aggregate;
+		}
 	}
 
 	@Nullable
-	private Throwable notifyBindingListener(@NonNull String name,
-																			 @Nullable Object value,
-																			 boolean bound,
-																			 @Nullable Throwable failure) {
+	private Throwable notifyBindingListener(@NonNull String name, @Nullable Object value, boolean bound) {
 		if (!(value instanceof HttpSessionBindingListener))
-			return failure;
+			return null;
 
 		Boolean previousCallback = BINDING_LISTENER_CALLBACK.get();
 		BINDING_LISTENER_CALLBACK.set(Boolean.TRUE);
 		try {
-			HttpSessionBindingEvent event = new HttpSessionBindingEvent(this, name, value);
+			HttpSessionBindingEvent event = new HttpSessionBindingEvent(this.state.storeHandle, name, value);
 			if (bound)
 				((HttpSessionBindingListener) value).valueBound(event);
 			else
 				((HttpSessionBindingListener) value).valueUnbound(event);
 		} catch (Throwable e) {
-			if (failure == null)
-				return e;
-			if (failure != e)
-				failure.addSuppressed(e);
+			return e;
 		} finally {
 			if (previousCallback == null)
 				BINDING_LISTENER_CALLBACK.remove();
@@ -486,7 +531,7 @@ public final class SokletHttpSession implements HttpSession {
 				BINDING_LISTENER_CALLBACK.set(previousCallback);
 		}
 
-		return failure;
+		return null;
 	}
 
 	@SuppressWarnings("unchecked")
@@ -500,6 +545,6 @@ public final class SokletHttpSession implements HttpSession {
 	@Override
 	public boolean isNew() {
 		ensureNotInvalidated();
-		return this.isNew;
+		return this.state.isNew;
 	}
 }

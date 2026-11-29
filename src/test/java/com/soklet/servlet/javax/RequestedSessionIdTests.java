@@ -77,6 +77,23 @@ public class RequestedSessionIdTests {
 	}
 
 	@Test
+	public void mutatingReturnedCookiePreservesRequestedSessionIdAndSource() {
+		SokletHttpSession session = SokletHttpSession.fromServletContext(SokletServletContext.fromDefaults());
+		String id = session.getId();
+		Request request = Request.withRawUrl(HttpMethod.GET, "/path;jsessionid=fromUrl")
+				.headers(Map.of("Cookie", List.of("JSESSIONID=" + id))).build();
+		HttpServletRequest http = SokletHttpServletRequest.withRequest(request).httpSession(session).build();
+
+		http.getCookies()[0].setValue("");
+
+		Assertions.assertEquals(id, http.getRequestedSessionId());
+		Assertions.assertTrue(http.isRequestedSessionIdValid());
+		Assertions.assertTrue(http.isRequestedSessionIdFromCookie());
+		Assertions.assertFalse(http.isRequestedSessionIdFromURL());
+		Assertions.assertEquals(id, http.getCookies()[0].getValue());
+	}
+
+	@Test
 	public void urlRequestedSessionIdUsedWhenNoCookiePresent() {
 		Request request = Request.withRawUrl(HttpMethod.GET, "/path;jsessionid=url123/next")
 				.build();

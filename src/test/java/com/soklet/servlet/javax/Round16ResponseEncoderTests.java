@@ -29,6 +29,34 @@ public class Round16ResponseEncoderTests {
 	private static final String DECODER_ONLY_CHARSET = "ISO-2022-CN";
 
 	@Test
+	public void pendingSurrogateCountsAsContentBeforeEncodingEmitsBytes() throws Exception {
+		var response = SokletHttpServletResponse.fromRawPath("/x", SokletServletContext.fromDefaults());
+		response.setCharacterEncoding("UTF-8");
+		var writer = response.getWriter();
+		writer.write('\uD83D');
+		assertThrows(IllegalStateException.class, () -> response.setBufferSize(128));
+		assertArrayEquals("\uD83D".getBytes(StandardCharsets.UTF_8), bodyBytesOrEmpty(response.toMarshaledResponse()));
+		writer.write('\uDE00');
+		writer.close();
+		assertArrayEquals("\uD83D\uDE00".getBytes(StandardCharsets.UTF_8), bodyBytesOrEmpty(response.toMarshaledResponse()));
+	}
+
+	@Test
+	public void conversionFinalizesEachSnapshotWhileTheWriterRemainsUsable() throws Exception {
+		var response = SokletHttpServletResponse.fromRawPath("/x", SokletServletContext.fromDefaults());
+		Charset charset = Charset.forName("ISO-2022-JP");
+		response.setCharacterEncoding(charset.name());
+		var writer = response.getWriter();
+		writer.write("日本");
+		assertArrayEquals("日本".getBytes(charset), bodyBytesOrEmpty(response.toMarshaledResponse()));
+		assertArrayEquals("日本".getBytes(charset), (byte[]) response.toResponse().getBody().orElseThrow());
+		assertFalse(response.isCommitted());
+		writer.write("語");
+		writer.flush();
+		assertArrayEquals("日本語".getBytes(charset), bodyBytesOrEmpty(response.toMarshaledResponse()));
+	}
+
+	@Test
 	public void decoderOnlyCharsetFailuresPreserveResponseAndRemainChecked() {
 		assertFalse(Charset.forName(DECODER_ONLY_CHARSET).canEncode());
 		for (String source : List.of("explicit", "content-type", "context")) {
@@ -58,6 +86,29 @@ public class Round16ResponseEncoderTests {
 			}
 			response.setBufferSize(7);
 			assertEquals(7, response.getBufferSize());
+		}
+	}
+
+	@Test
+	public void sendErrorRecoversFromDecoderOnlyCharset() throws Exception {
+		for (boolean suppliedMessage : List.of(true, false)) {
+			var context = SokletServletContext.fromDefaults();
+			context.setResponseCharacterEncoding(DECODER_ONLY_CHARSET);
+			var response = SokletHttpServletResponse.fromRawPath("/x", context);
+			assertThrows(UnsupportedEncodingException.class, response::getWriter);
+			response.getOutputStream().write(42);
+
+			if (suppliedMessage)
+				response.sendError(404, "Café introuvable");
+			else
+				response.sendError(404);
+
+			assertTrue(response.isCommitted());
+			assertEquals(404, response.getStatus());
+			assertEquals("UTF-8", response.getCharacterEncoding());
+			assertEquals("text/plain; charset=UTF-8", response.getHeader("Content-Type"));
+			String expected = suppliedMessage ? "Café introuvable" : "Not Found";
+			assertArrayEquals(expected.getBytes(StandardCharsets.UTF_8), bodyBytesOrEmpty(response.toMarshaledResponse()));
 		}
 	}
 

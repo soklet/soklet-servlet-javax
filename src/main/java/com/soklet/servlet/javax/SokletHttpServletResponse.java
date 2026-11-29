@@ -33,6 +33,7 @@ import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
 import java.io.UnsupportedEncodingException;
@@ -102,7 +103,7 @@ public final class SokletHttpServletResponse implements HttpServletResponse {
 	@NonNull
 	private final ServletContext servletContext;
 	@NonNull
-	private final List<@NonNull Cookie> cookies;
+	private final List<@NonNull CapturedCookie> cookies;
 	@NonNull
 	private final Map<@NonNull String, @NonNull List<@NonNull String>> headers;
 	@NonNull
@@ -203,7 +204,7 @@ public final class SokletHttpServletResponse implements HttpServletResponse {
 	 * Empty buffers are represented as an absent body for HEAD requests and {@code 204}, {@code 205}, and {@code 304}.
 	 * Nonempty bodies are preserved for Soklet's normal response validation.
 	 * <p>
-	 * This method copies the captured body into a finite response. It does not transmit bytes or
+	 * This method finishes a snapshot of the captured body in its selected encoding. Further writes remain possible. It does not transmit bytes or
 	 * create a native streaming body; memory use includes the capture and conversion copies.
 	 *
 	 * @return the captured application response
@@ -225,7 +226,7 @@ public final class SokletHttpServletResponse implements HttpServletResponse {
 	 * Empty buffers are represented as an absent body for HEAD requests and {@code 204}, {@code 205}, and {@code 304}.
 	 * Nonempty bodies are preserved for Soklet's normal response validation.
 	 * <p>
-	 * This method copies the captured body into a finite response. It does not transmit bytes or
+	 * This method finishes a snapshot of the captured body in its selected encoding. Further writes remain possible. It does not transmit bytes or
 	 * create a native streaming body; memory use includes the capture and conversion copies.
 	 *
 	 * @return the captured marshaled response
@@ -249,19 +250,7 @@ public final class SokletHttpServletResponse implements HttpServletResponse {
 				));
 
 		List<@NonNull ResponseCookie> cookies = getCookies().stream()
-				.map(cookie -> {
-					ResponseCookie.Builder builder = ResponseCookie.with(cookie.getName(), cookie.getValue())
-							.path(cookie.getPath())
-							.secure(cookie.getSecure())
-							.httpOnly(cookie.isHttpOnly())
-							.domain(cookie.getDomain());
-
-					if (cookie.getMaxAge() >= 0)
-						builder.maxAge(Duration.ofSeconds(cookie.getMaxAge()));
-
-					return builder.build();
-				})
-				.collect(Collectors.toList());
+				.map(CapturedCookie::toResponseCookie).toList();
 
 		return MarshaledResponse.withStatusCode(getStatus())
 				.body(body)
@@ -271,7 +260,8 @@ public final class SokletHttpServletResponse implements HttpServletResponse {
 	}
 
 	private byte @Nullable [] getResponseBody() {
-		byte[] body = getResponseOutputStream().toByteArray();
+		byte[] body = this.responseWriter == null || getResponseOutputStream().size() > 0
+				? getResponseOutputStream().toByteArray() : this.responseWriter.snapshot();
 		// Servlet buffers exist even when no content was written. Only normalize
 		// HEAD or supported bodyless final statuses; preserve empty ordinary responses.
 		return body.length == 0 && ((this.httpServletRequest != null && "HEAD".equals(this.httpServletRequest.getMethod()))
@@ -299,7 +289,7 @@ public final class SokletHttpServletResponse implements HttpServletResponse {
 	}
 
 	@NonNull
-	private List<@NonNull Cookie> getCookies() {
+	private List<@NonNull CapturedCookie> getCookies() {
 		return this.cookies;
 	}
 
@@ -315,26 +305,28 @@ public final class SokletHttpServletResponse implements HttpServletResponse {
 
 		List<@NonNull String> values = new ArrayList<>(getCookies().size());
 
-		for (Cookie cookie : getCookies())
-			values.add(toSetCookieHeaderValue(cookie));
+		for (CapturedCookie cookie : getCookies())
+			values.add(cookie.toResponseCookie().toSetCookieHeaderRepresentation());
 
 		return values;
 	}
 
-	@NonNull
-	private String toSetCookieHeaderValue(@NonNull Cookie cookie) {
-		requireNonNull(cookie);
+	/** Captures the values exposed by a Servlet cookie, including subclass accessors. */
+	private record CapturedCookie(@NonNull String name, @Nullable String value,
+			@Nullable String path, @Nullable String domain, int maxAge, boolean secure, boolean httpOnly) {
+		private CapturedCookie(@NonNull Cookie cookie) {
+			this(cookie.getName(), cookie.getValue(), cookie.getPath(), cookie.getDomain(),
+					cookie.getMaxAge(), cookie.getSecure(), cookie.isHttpOnly());
+		}
 
-		ResponseCookie.Builder builder = ResponseCookie.with(cookie.getName(), cookie.getValue())
-				.path(cookie.getPath())
-				.secure(cookie.getSecure())
-				.httpOnly(cookie.isHttpOnly())
-				.domain(cookie.getDomain());
-
-		if (cookie.getMaxAge() >= 0)
-			builder.maxAge(Duration.ofSeconds(cookie.getMaxAge()));
-
-		return builder.build().toSetCookieHeaderRepresentation();
+		@NonNull
+		private ResponseCookie toResponseCookie() {
+			ResponseCookie.Builder builder = ResponseCookie.with(name, value)
+					.path(path).domain(domain).secure(secure).httpOnly(httpOnly);
+			if (maxAge >= 0)
+				builder.maxAge(Duration.ofSeconds(maxAge));
+			return builder.build();
+		}
 	}
 
 	private void putHeaderValue(@NonNull String name,
@@ -446,7 +438,7 @@ public final class SokletHttpServletResponse implements HttpServletResponse {
 		if (isBodylessStatusCode(statusCode))
 			return;
 
-		if (getResponseOutputStream().size() > 0)
+		if (bufferedByteCount() > 0)
 			return;
 
 		String payload = message;
@@ -460,6 +452,8 @@ public final class SokletHttpServletResponse implements HttpServletResponse {
 			return;
 
 		Charset charset = getEffectiveCharset();
+		if (!charset.canEncode())
+			charset = StandardCharsets.UTF_8;
 		byte[] bytes = payload.getBytes(charset);
 		getResponseOutputStream().write(bytes, 0, bytes.length);
 
@@ -477,8 +471,12 @@ public final class SokletHttpServletResponse implements HttpServletResponse {
 		this.contentType = null;
 	}
 
+	private long bufferedByteCount() {
+		return getResponseOutputStream().size() + (this.responseWriter == null ? 0L : this.responseWriter.encodedLength);
+	}
+
 	private void maybeCommitOnWrite() {
-		if (!getResponseCommitted() && getResponseOutputStream().size() >= getResponseBufferSizeInBytes())
+		if (!getResponseCommitted() && bufferedByteCount() >= getResponseBufferSizeInBytes())
 			setResponseCommitted(true);
 	}
 
@@ -555,7 +553,7 @@ public final class SokletHttpServletResponse implements HttpServletResponse {
 			return;
 
 		if (cookie != null)
-			getCookies().add(cookie);
+			getCookies().add(new CapturedCookie(cookie));
 	}
 
 	@Override
@@ -646,13 +644,7 @@ public final class SokletHttpServletResponse implements HttpServletResponse {
 
 	@Nullable
 	private String getRawQuery() {
-		HttpServletRequest httpServletRequest = getHttpServletRequest().orElse(null);
-
-		if (httpServletRequest == null)
-			return null;
-
-		String rawQuery = httpServletRequest.getQueryString();
-		return rawQuery == null || rawQuery.isEmpty() ? null : rawQuery;
+		return getHttpServletRequest().map(HttpServletRequest::getQueryString).orElse(null);
 	}
 
 	private static final class ParsedLocation {
@@ -1162,10 +1154,9 @@ public final class SokletHttpServletResponse implements HttpServletResponse {
 				String normalized = normalizePath(base);
 				finalLocation = buildAbsoluteLocation(scheme, baseAuthority, normalized, query, parsed.rawFragment);
 			} else {
-				int idx = base.lastIndexOf('/');
-				String parent = (idx <= 0) ? "/" : base.substring(0, idx);
-				String resolvedPath = parent.endsWith("/") ? parent + path : parent + "/" + path;
-				String normalized = normalizePath(resolvedPath);
+				int lastSlash = base.lastIndexOf('/');
+				String parent = lastSlash < 0 ? "/" : base.substring(0, lastSlash + 1);
+				String normalized = normalizePath(parent + path);
 				finalLocation = buildAbsoluteLocation(scheme, baseAuthority, normalized, query, parsed.rawFragment);
 			}
 		}
@@ -1499,7 +1490,7 @@ public final class SokletHttpServletResponse implements HttpServletResponse {
 			try {
 				// A known charset can be decoder-only. Validate its encoder before
 				// freezing the encoding or choosing this response's output method.
-				responseWriter = new ResettableResponseWriter(getResponseOutputStream(), enc);
+				responseWriter = new ResettableResponseWriter(enc);
 			} catch (UnsupportedOperationException e) {
 				UnsupportedEncodingException failure = new UnsupportedEncodingException(enc.name());
 				failure.initCause(e);
@@ -1699,7 +1690,7 @@ public final class SokletHttpServletResponse implements HttpServletResponse {
 			throw new IllegalArgumentException("Buffer size must be greater than 0");
 
 		// Per Servlet spec, setBufferSize must be called before any content is written
-		if (getResponseOutputStream().size() > 0)
+		if (getResponseOutputStream().size() > 0 || (this.responseWriter != null && !this.responseWriter.characters.isEmpty()))
 			throw new IllegalStateException("setBufferSize must be called before any content is written");
 
 		setResponseBufferSizeInBytes(size);
@@ -1840,29 +1831,50 @@ public final class SokletHttpServletResponse implements HttpServletResponse {
 	 * Keeps the acquired PrintWriter stable while discarding encoder state along
 	 * with resetBuffer's bytes (shift state, BOM state, and pending surrogates).
 	 */
-	private static final class ResettableResponseWriter extends Writer {
-		@NonNull
-		private final ByteArrayOutputStream output;
+	private final class ResettableResponseWriter extends Writer {
 		@NonNull
 		private final Charset charset;
 		@NonNull
+		private final StringBuilder characters = new StringBuilder();
+		private long encodedLength;
+		// The live encoder supplies byte-accurate Servlet commitment thresholds.
+		// Each conversion finishes a fresh encoding of the captured characters.
+		@NonNull
+		private final OutputStream counter = new OutputStream() {
+			@Override
+			public void write(int value) {
+				encodedLength++;
+			}
+
+			@Override
+			public void write(byte[] bytes, int offset, int length) {
+				encodedLength += length;
+			}
+		};
+		@NonNull
 		private OutputStreamWriter delegate;
 
-		private ResettableResponseWriter(@NonNull ByteArrayOutputStream output, @NonNull Charset charset) {
-			this.output = requireNonNull(output);
+		private ResettableResponseWriter(@NonNull Charset charset) {
 			this.charset = requireNonNull(charset);
-			this.delegate = new OutputStreamWriter(output, charset);
+			this.delegate = new OutputStreamWriter(this.counter, charset);
 		}
 
 		private void resetEncoder() {
-			// Do not flush/close the discarded encoder: that would reintroduce
-			// pending content into the freshly reset response.
-			this.delegate = new OutputStreamWriter(this.output, this.charset);
+			this.characters.setLength(0);
+			this.encodedLength = 0;
+			this.delegate = new OutputStreamWriter(this.counter, this.charset);
+		}
+
+		private byte @NonNull [] snapshot() {
+			return this.characters.toString().getBytes(this.charset);
 		}
 
 		@Override
 		public void write(char @NonNull [] chars, int offset, int length) throws IOException {
-			this.delegate.write(chars, offset, length);
+			if (!responseOutputSuspended) {
+				this.delegate.write(chars, offset, length);
+				this.characters.append(chars, offset, length);
+			}
 		}
 
 		@Override

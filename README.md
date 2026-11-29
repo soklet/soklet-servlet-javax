@@ -31,15 +31,16 @@ This library has no implementation dependencies beyond Soklet and the chosen Ser
 
 Like Soklet, this library assumes Java 21+.
 
-Version 2.0.0 requires Soklet 4.0.0 or later and is not compatible with Soklet
-3.x. Upgrade build toolchains and deployment runtimes that still use Java 17 to
-Java 21 or later before adopting these releases. Soklet and the Servlet API remain
-provided dependencies: standalone
-applications must declare both explicitly, as shown below. When upgrading, update both
-the adapter and core coordinates. The four nested adapter builder classes are
-now final. The internal `SokletHttpSession.setSessionId(...)` and
-`SokletHttpServletResponse.setPrintWriter(...)` hooks are no longer public;
-use `HttpServletRequest.changeSessionId()` and `HttpServletResponse.getWriter()`
+Version 2.1.0 supports Soklet 4.0.0 and later. Standalone applications must
+declare Soklet and the Servlet API explicitly, as shown below. Adapter 2.1.0
+adds `SokletHttpSession.getSessionStoreHandle()` for application-managed session
+stores and preserves each request's previous access time.
+
+When upgrading from adapter 1.x, update the adapter and core coordinates and use
+Java 21 or later for builds and deployment. In 2.0.0 the four nested adapter
+builder classes became final and the internal `SokletHttpSession.setSessionId(...)`
+and `SokletHttpServletResponse.setPrintWriter(...)` hooks became private to the
+adapter. Use `HttpServletRequest.changeSessionId()` and `HttpServletResponse.getWriter()`
 for the supported servlet operations.
 
 For upgrade details, see the [servlet migration guide](https://github.com/soklet/soklet/blob/master/MIGRATING_TO_4_0.md#servlet-adapters).
@@ -61,12 +62,12 @@ formatting methods applications use on `ServletPrintWriter`.
 <dependency>
   <groupId>com.soklet</groupId>
   <artifactId>soklet-servlet-javax</artifactId>
-  <version>2.0.0</version>
+  <version>2.1.0</version>
 </dependency>
 <dependency>
   <groupId>com.soklet</groupId>
   <artifactId>soklet</artifactId>
-  <version>4.0.0</version>
+  <version>4.1.0</version>
 </dependency>
 <dependency>
   <groupId>javax.servlet</groupId>
@@ -83,8 +84,8 @@ repositories {
 }
 
 dependencies {
-  implementation 'com.soklet:soklet-servlet-javax:2.0.0'
-  implementation 'com.soklet:soklet:4.0.0'
+  implementation 'com.soklet:soklet-servlet-javax:2.1.0'
+  implementation 'com.soklet:soklet:4.1.0'
   implementation 'javax.servlet:javax.servlet-api:4.0.1'
 }
 ```
@@ -118,7 +119,10 @@ dependencies {
   Client cookie pairs that the chosen Servlet API cannot represent are ignored
   individually; valid neighboring cookies are retained.
   Session invalidation detaches attributes even if a binding listener throws;
-  listener failures can still propagate after cleanup.
+  a single listener failure propagates unchanged after cleanup. When an attribute
+  change or invalidation encounters multiple failures, it throws a fresh
+  `IllegalStateException` with the first failure as its cause and later failures
+  suppressed in the order in which they occurred.
 - `filesystemResourceRoot` requires an existing, trusted, immutable directory.
   The adapter pins its real path and rejects links outside it during resource
   lookup and listing. Concurrent tree changes are unsupported because a returned
@@ -147,11 +151,14 @@ dependencies {
   occurrence order. `setHeader("Set-Cookie", value)` replaces both forms.
   Cookies preceding a later raw header are represented as header values during
   conversion; trailing ordinary cookies remain structured response cookies.
+- Each `addCookie` call captures the cookie's name, value, path, domain, max age, Secure flag, and HttpOnly flag. The adapter omits the legacy Servlet 4 `Version` and `Comment` attributes from the rendered cookie. Each conversion through `toResponse()` or `toMarshaledResponse()` finishes a snapshot of the selected character encoding. The application can continue using the writer after conversion.
 - A response charset that cannot encode text (for example, the JDK's
   decoder-only `ISO-2022-CN`) makes `getWriter()` raise
   `UnsupportedEncodingException` without acquiring the writer or locking the
   output method. Before commitment, a supported encoding override can recover;
-  raw output-stream access also remains available.
+  raw output-stream access also remains available. If the configured charset is
+  decoder-only, `sendError` encodes its generated text in UTF-8 and sets the
+  response charset to UTF-8.
 - Generated error responses use safe plain text and replace stale representation
   metadata. Redirects that clear the body also remove the previous representation's
   metadata. Cookies and unrelated application headers are preserved.
@@ -175,6 +182,26 @@ request parameter parsing or reader acquisition.
 `println`, `printf`, and `format` do not commit a response merely by being
 called. Explicit flush/close and filling the configured buffer still commit.
 `sendError` never generates a body for a bodyless HTTP status.
+
+When a request is built with an existing Soklet session, the session records that request once.
+On the request’s session view, `getLastAccessedTime()` reports the previous request’s access
+time, or the creation time for a new session. That value stays fixed across overlapping requests.
+The views share the session ID, attributes, timeout, and invalidation.
+
+For idle expiration, retain the handle returned by `SokletHttpSession.fromServletContext(context)`.
+Its `getLastAccessedTime()` tracks the latest request associated with the session. If the adapter
+created the session through `request.getSession()`, obtain that same store handle with
+`((SokletHttpSession) request.getSession()).getSessionStoreHandle()`. Pass the stored handle
+to each subsequent request builder via `httpSession(...)`. The request inherits the
+valid session's servlet context by default. If you call `servletContext(...)`, the
+adapter associates the session only when it belongs to that same context instance.
+A session from another context stays with its original application. The new
+request's `getSession(false)` returns `null`, and `getSession()` creates a local session.
+Binding listeners receive the store handle from `HttpSessionBindingEvent.getSession()`
+for both binding and unbinding, including unbinding during invalidation.
+The session's final ID remains available to unbinding listeners through `getId()`.
+If a supplied `HttpSession` is invalidated during the request, `getSession(false)`
+returns `null` and `getSession()` creates a session using the request's servlet context.
 
 New sessions snapshot the context timeout from minutes into seconds; nonpositive
 values mean no timeout, and values above the seconds range saturate at

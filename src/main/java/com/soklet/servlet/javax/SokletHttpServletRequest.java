@@ -174,7 +174,6 @@ public final class SokletHttpServletRequest implements HttpServletRequest {
 	private IllegalRequestException parameterParsingFailure;
 	private boolean parametersAccessed;
 	private boolean bodyParametersAccessed;
-	private boolean sessionCreated;
 	@NonNull
 	private final TrustPolicy forwardedHeaderTrustPolicy;
 	@Nullable
@@ -211,12 +210,26 @@ public final class SokletHttpServletRequest implements HttpServletRequest {
 		this.contentType = parseContentType(request).orElse(null);
 		this.host = builder.host;
 		this.port = builder.port;
-		this.servletContext = builder.servletContext == null ? SokletServletContext.fromDefaults() : builder.servletContext;
-		this.httpSession = builder.httpSession;
 		this.forwardedHeaderTrustPolicy = builder.forwardedHeaderTrustPolicy;
 		this.trustedProxyPredicate = builder.trustedProxyPredicate;
 		this.allowOriginFallback = builder.allowOriginFallback;
 		this.requestReadMethod = RequestReadMethod.UNSPECIFIED;
+		HttpSession suppliedSession = validSession(builder.httpSession);
+		ServletContext context = builder.servletContext;
+		if (suppliedSession != null) {
+			try {
+				ServletContext sessionContext = suppliedSession.getServletContext();
+				if (sessionContext == null || (context != null && context != sessionContext))
+					suppliedSession = null;
+				else
+					context = sessionContext;
+			} catch (IllegalStateException invalidated) {
+				suppliedSession = null;
+			}
+		}
+		this.servletContext = context != null ? context : SokletServletContext.fromDefaults();
+		this.httpSession = suppliedSession instanceof SokletHttpSession session
+				? session.associateRequest() : suppliedSession;
 	}
 
 	@NonNull
@@ -501,30 +514,23 @@ public final class SokletHttpServletRequest implements HttpServletRequest {
 
 	@NonNull
 	private Optional<HttpSession> getHttpSession() {
-		HttpSession current = this.httpSession;
-
-		if (current instanceof SokletHttpSession && ((SokletHttpSession) current).isInvalidated()) {
-			this.httpSession = null;
-			return Optional.empty();
-		}
-
-		return Optional.ofNullable(current);
+		this.httpSession = validSession(this.httpSession);
+		return Optional.ofNullable(this.httpSession);
 	}
 
-	private void setHttpSession(@Nullable HttpSession httpSession) {
-		this.httpSession = httpSession;
-	}
+	@Nullable
+	private static HttpSession validSession(@Nullable HttpSession session) {
+		if (session == null)
+			return null;
+		if (session instanceof SokletHttpSession sokletSession)
+			return sokletSession.isInvalidated() ? null : session;
 
-	private void touchSession(@NonNull HttpSession httpSession,
-														boolean createdNow) {
-		requireNonNull(httpSession);
-
-		if (httpSession instanceof SokletHttpSession) {
-			SokletHttpSession sokletSession = (SokletHttpSession) httpSession;
-			sokletSession.markAccessed();
-
-			if (!createdNow && !this.sessionCreated)
-				sokletSession.markNotNew();
+		// The Servlet API requires getCreationTime() to throw after invalidation.
+		try {
+			session.getCreationTime();
+			return session;
+		} catch (IllegalStateException invalidated) {
+			return null;
 		}
 	}
 
@@ -1201,6 +1207,14 @@ public final class SokletHttpServletRequest implements HttpServletRequest {
 			return this;
 		}
 
+		/**
+		 * Supplies a session for this request. A valid session provides the request's servlet
+		 * context when none is configured. With an explicit context, only sessions owned by
+		 * that context instance can be associated with the request.
+		 *
+		 * @param httpSession session to associate, or {@code null} for a request without an existing session
+		 * @return this builder
+		 */
 		@NonNull
 		public Builder httpSession(@Nullable HttpSession httpSession) {
 			this.httpSession = httpSession;
@@ -1285,7 +1299,13 @@ public final class SokletHttpServletRequest implements HttpServletRequest {
 
 	@Override
 	public @NonNull Cookie @Nullable [] getCookies() {
-		return this.cookies.isEmpty() ? null : this.cookies.toArray(new Cookie[0]);
+		if (this.cookies.isEmpty())
+			return null;
+
+		Cookie[] copies = new Cookie[this.cookies.size()];
+		for (int i = 0; i < copies.length; i++)
+			copies[i] = (Cookie) this.cookies.get(i).clone();
+		return copies;
 	}
 
 	@Override
@@ -1598,38 +1618,18 @@ public final class SokletHttpServletRequest implements HttpServletRequest {
 	@Override
 	@Nullable
 	public HttpSession getSession(boolean create) {
-		HttpSession currentHttpSession = getHttpSession().orElse(null);
-		boolean createdNow = false;
-
-		if (create && currentHttpSession == null) {
-			currentHttpSession = SokletHttpSession.fromServletContext(getServletContext());
-			setHttpSession(currentHttpSession);
-			this.sessionCreated = true;
-			createdNow = true;
+		HttpSession session = getHttpSession().orElse(null);
+		if (create && session == null) {
+			session = SokletHttpSession.createForRequest(getServletContext());
+			this.httpSession = session;
 		}
-
-		if (currentHttpSession != null)
-			touchSession(currentHttpSession, createdNow);
-
-		return currentHttpSession;
+		return session;
 	}
 
 	@Override
 	@NonNull
 	public HttpSession getSession() {
-		HttpSession currentHttpSession = getHttpSession().orElse(null);
-		boolean createdNow = false;
-
-		if (currentHttpSession == null) {
-			currentHttpSession = SokletHttpSession.fromServletContext(getServletContext());
-			setHttpSession(currentHttpSession);
-			this.sessionCreated = true;
-			createdNow = true;
-		}
-
-		touchSession(currentHttpSession, createdNow);
-
-		return currentHttpSession;
+		return requireNonNull(getSession(true));
 	}
 
 	@Override

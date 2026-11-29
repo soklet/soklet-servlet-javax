@@ -229,9 +229,10 @@ public class SessionBindingLivenessTests {
 					SessionBindingLivenessTests.<RuntimeException>throwUnchecked(failure);
 				}
 			});
-		IOException thrown = assertThrows(IOException.class, session::invalidate);
-		assertTrue(thrown == first || thrown == second);
-		assertArrayEquals(new Throwable[]{thrown == first ? second : first}, thrown.getSuppressed());
+		IllegalStateException thrown = assertThrows(IllegalStateException.class, session::invalidate);
+		Throwable cause = thrown.getCause();
+		assertTrue(cause == first || cause == second);
+		assertArrayEquals(new Throwable[]{cause == first ? second : first}, thrown.getSuppressed());
 		assertEquals(2, unbound.get());
 		assertThrows(IllegalStateException.class, () -> session.getAttribute("key"));
 	}

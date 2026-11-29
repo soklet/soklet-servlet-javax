@@ -125,6 +125,39 @@ public class CookieMappingTests {
 		assertCookieOrder(response, java.util.List.of());
 	}
 
+	@Test
+	public void addingAMutableCookieSnapshotsEachOccurrence() throws Exception {
+		var response = SokletHttpServletResponse.fromRawPath("/x", SokletServletContext.fromDefaults());
+		var cookie = new Cookie("id", "one");
+		cookie.setPath("/a");
+		response.addCookie(cookie);
+		cookie.setPath("/b");
+		cookie.setValue("two");
+		response.addCookie(cookie);
+		var expected = java.util.List.of("id=one; Path=/a", "id=two; Path=/b");
+		response.flushBuffer();
+		cookie.setPath("/later");
+		cookie.setValue("later");
+		assertCookieOrder(response, expected);
+	}
+
+	@Test
+	public void subclassAccessorsAreSnapshottedWithoutCallingClone() {
+		var response = SokletHttpServletResponse.fromRawPath("/x", SokletServletContext.fromDefaults());
+		var value = new StringBuilder("first");
+		Cookie cookie = new Cookie("id", "unused") {
+			@Override public String getValue() { return value.toString(); }
+			@Override public Object clone() { throw new AssertionError("Application cookie must not be cloned"); }
+		};
+		response.addCookie(cookie);
+		value.replace(0, value.length(), "second");
+		response.addCookie(cookie);
+		value.setLength(0);
+		var expected = java.util.List.of("id=first", "id=second");
+		Assertions.assertEquals(expected, java.util.List.copyOf(response.getHeaders("Set-Cookie")));
+		assertCookieOrder(response, expected);
+	}
+
 	private static void assertCookieOrder(SokletHttpServletResponse response, java.util.List<String> expected) {
 		var marshaled = response.toMarshaledResponse();
 		var serialized = new java.util.ArrayList<String>();

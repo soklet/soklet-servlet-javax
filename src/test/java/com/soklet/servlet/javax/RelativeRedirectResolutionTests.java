@@ -25,6 +25,7 @@ import org.junit.jupiter.api.Test;
 
 import javax.annotation.concurrent.ThreadSafe;
 import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletRequestWrapper;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -50,6 +51,17 @@ public class RelativeRedirectResolutionTests {
 		MarshaledResponse mr = resp.toMarshaledResponse();
 		// Expected: /a/b/d (parent of /a/b/c is /a/b)
 		Assertions.assertEquals(List.of("https://example.com/a/b/d"), mr.getHeaders().get("Location"));
+	}
+
+	@Test
+	public void relativeRedirectPreservesEmptySegmentsInParentPath() throws Exception {
+		for (String base : List.of("/folder//page", "/folder//")) {
+			Request request = Request.withRawUrl(HttpMethod.GET, base)
+					.headers(Map.of("Host", List.of("example.com"))).build();
+			SokletHttpServletResponse response = responseWithTrustedForwardedHeaders(request);
+			response.sendRedirect("next?view=1#top");
+			Assertions.assertEquals("http://example.com/folder//next?view=1#top", response.getHeader("Location"), base);
+		}
 	}
 
 	@Test
@@ -95,6 +107,22 @@ public class RelativeRedirectResolutionTests {
 
 		MarshaledResponse mr = resp.toMarshaledResponse();
 		Assertions.assertEquals(List.of("https://example.com/a/b/c?x=1%2F2&y=a+b#frag"), mr.getHeaders().get("Location"));
+	}
+
+	@Test
+	public void relativeRedirectInheritsAnExplicitlyEmptyBaseQuery() throws Exception {
+		Request request = Request.withPath(HttpMethod.GET, "/page").headers(Map.of("Host", List.of("example.com"))).build();
+		HttpServletRequest base = new HttpServletRequestWrapper(SokletHttpServletRequest.withRequest(request).build()) {
+			@Override
+			public String getQueryString() {
+				return "";
+			}
+		};
+		for (String reference : List.of("", "#section")) {
+			SokletHttpServletResponse response = SokletHttpServletResponse.fromHttpServletRequest(base);
+			response.sendRedirect(reference);
+			Assertions.assertEquals("http://example.com/page?" + reference, response.getHeader("Location"));
+		}
 	}
 
 	@Test
