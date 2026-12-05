@@ -90,6 +90,12 @@ dependencies {
 }
 ```
 
+## Upgrading a session store from 2.0.0
+
+If your store saves `request.getSession()`, change the value it retains to `((SokletHttpSession) request.getSession()).getSessionStoreHandle()`. Supply that handle to later request builders with `httpSession(handle)`. Each request gets its own view, whose access time stays fixed for that request. An idle-expiration job reading the old view can expire an active session. Use the handle for the sweep and the session ID for identity across requests.
+
+Let the builder inherit the session’s servlet context, or pass the same context instance that created the session. A different explicit context causes `getSession(false)` to return `null` and `getSession()` to create a session in that context.
+
 ## Correctness and compatibility notes
 
 - Request parameter methods share one snapshot, retain every repeated value,
